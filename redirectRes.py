@@ -1189,41 +1189,67 @@ titles = [
     "1974 United States House of Representatives elections in Arkansas",
 ]
 
-DRY_RUN = True
+TARGET_USER = 'MisterWat3rm3l0n'
 
 SUMMARY = (
-    'Please see [[Wikipedia talk:WikiProject Elections and Referendums'
+    '[[Wikipedia talk:WikiProject Elections and Referendums'
     '#Handling US election articles mass-created from redirects'
     '|per unanimous consensus]]'
 )
 
+DRY_RUN = True
+
 for title in titles:
     page = pywikibot.Page(site, title)
 
-    # Configured this to skip when the page is already a redirect.
     if page.isRedirectPage():
         print(f'[SKIP] {title}: already a redirect')
         continue
 
-    found = False
+    try:
+        revs = list(page.revisions(total=15, content=True))
+    except Exception as e:
+        print(f'[ERROR] {title}: {e}')
+        continue
 
-    for rev in page.revisions(reverse=True, content=True):
-        text = rev.text
-        if text and text.strip().lower().startswith('#redirect'):
-            oldid = rev.revid
-            print(f'[FOUND] {title} -> oldid={oldid}')
+    target_rev = None
+    target_index = None
 
-            if DRY_RUN:
-                print(f'  [DRY RUN] Would restore to revision {oldid}')
-            else:
-                try:
-                    page.text = text
-                    page.save(summary=SUMMARY)
-                    print(f'  [SAVED] Restored to {oldid}')
-                except Exception as e:
-                    print(f'  [ERROR] {e}')
-            found = True
+    for i, rev in enumerate(revs):
+        if rev.user != TARGET_USER:
+            continue
+
+        tags = rev.tags or []
+        summary = rev.comment or ''
+
+        if 'Removed redirect' in tags or 'mw-removed-redirect' in tags:
+            target_rev = rev
+            target_index = i
             break
 
-    if not found:
-        print(f'[SKIP] {title}: when redirect is not there')
+        if 'new article' in summary.lower() or 'removed redirect' in summary.lower():
+            target_rev = rev
+            target_index = i
+            break
+
+    if target_rev is None:
+        print(f'[SKIP] {title}: no redirect-removal edit by {TARGET_USER}')
+        continue
+
+    if target_index + 1 >= len(revs):
+        print(f'[SKIP] {title}: no revision before target edit')
+        continue
+
+    old_redirect_rev = revs[target_index + 1]
+
+    print(f'[FOUND] {title}: target revid={target_rev.revid}, restore to revid={old_redirect_rev.revid}')
+
+    if DRY_RUN:
+        print(f'  [DRY RUN] Would restore to revision {old_redirect_rev.revid}')
+    else:
+        try:
+            page.text = old_redirect_rev.text
+            page.save(summary=SUMMARY)
+            print(f'  [SAVED] Restored to {old_redirect_rev.revid}')
+        except Exception as e:
+            print(f'  [ERROR] {e}')
