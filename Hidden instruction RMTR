@@ -1,0 +1,351 @@
+import difflib, re, traceback
+from datetime import datetime, UTC
+import pywikibot, mwparserfromhell
+from pywikibot.exceptions import EditConflictError
+
+SITE = pywikibot.Site("en", "wikipedia")
+BOT_NAME = "ThilioBot"
+pywikibot.config.user_agent_format = (
+    "{username} ThilioBot/task3"
+    "(https://en.wikipedia.org/wiki/User:ThilioBot)"
+)
+RMTR_PAGE = "Wikipedia:Requested moves/Technical requests"
+SHUTOFF_PAGE = "User:ThilioBot/Shutoff"
+TASK3_ENABLE_PAGE = "User:ThilioBot/Task3"
+TEMPLATE_PAGE = (
+    "Wikipedia:Requested moves/Technical requests/Hidden Instructions"
+) 
+DRY_RUN = True
+SECTONS = {
+    "TECHNICAL": (
+        "technical", "Technical requests", "technical requests"
+    ),
+    "UNCONTROVERSIAL": (
+        "uncontroversial", "Uncontroversial technical requests", "uncontroversial"
+    ),
+    "Rtrum": (
+        "revert", "Requests to revert undiscussed moves", "revert"
+    ),
+    "CONTESTED": (
+        "contested", "Contested technical requests", "contested"
+    ),
+    "ADMIN": (
+        "admin", "Administrator needed", "administrator"
+    ),
+}
+
+def log(msg):
+    ts = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    print(f"[{ts}] {BOT_NAME}[task3]: {msg}", flush=True)
+def chek_emrgncy_stp():
+    try:
+        text = pywikibot.Page(
+            SITE, SHUTOFF_PAGE
+        ).text.strip().lower()
+        return "stop" in text
+
+    except Exception as e:
+        log(f"Can not RUN shutoff: {e}")
+        return True
+def task_enabld():
+    try:
+        text = pywikibot.Page(
+            SITE, TASK3_ENABLE_PAGE
+        ).text.strip().lower()
+        return text in {
+            "on", "enable", "enabled", "yes", "true", "1"
+        }
+    except Exception as e:
+        log(f"Can not RUN task: {e}")
+        return False
+def load_branchx():
+    text = pywikibot.Page(SITE, TEMPLATE_PAGE).text
+    code = mwparserfromhell.parse(text)
+    switches = [
+        t for t in code.filter_templates()
+        if str(t.name).strip().lower().startswith("#switch:")
+    ]
+    if len(switches) != 1:
+        raise ValueError(
+            "Could not RUN canoniswitch."
+        )
+    branchx = {}
+    for param in switches[0].params:
+        name = str(param.name).strip()
+        if name in branchx:
+            raise ValueError(
+                f"Duplic  canoni branch: {name}"
+            )
+        branchx[name] = str(param.value).strip()
+    for key, (param, _, _) in SECTONS.items():
+        if not branchx.get(param):
+            raise ValueError(
+                f"Mpty canonibranch: {param}"
+            )
+    return branchx
+# SHE NOTICE ACTUALLY HEADING LINES.
+HEADING_RE = re.compile(
+    r"(?m)^(={2,6})(?!=)[^\n]*?(?<!=)\1[ \t]*$"
+)
+SPN_R = re.compile(
+    r"<span\b[^>]*>\s*</span>",
+    re.I
+)
+# Acknowledge the beginning of a mov request.
+REQ_REE = re.compile(
+    r"(?mi)^[ \t]*\*+[ \t]*"
+    r"(?:"
+    r"\{\{\s*(?:subst:)?RMassist\b"
+    r"|\[\["
+    r"|\{\{\s*unsigned\b"
+    r")"
+)
+COMNT_RE = re.compile(
+    r"<!--.*?-->",
+    re.S
+)
+HATNOTE_RE = re.compile(
+    r"\{\{\s*hatnote\b",
+    re.I
+)
+TAG_RE = re.compile(
+    r"</?noinclude\s*>|</(?=\s|$)",
+    re.I
+)
+def heading_name(line):
+    line = re.sub(r"^=+|=+\s*$", "", line).strip()
+    return SPN_R.sub("", line).strip().casefold()
+def headings(text):
+    masked = re.sub(
+        r"<!--.*?-->|<nowiki\b[^>]*>.*?</nowiki\s*>",
+        lambda m: re.sub(r"[^\n]", " ", m.group()),
+        text,
+        flags=re.I | re.S
+    )
+
+    return list(HEADING_RE.finditer(masked))
+def find_heading(text, key):
+    _, title, _ = SECTONS[key]
+    matches = []
+
+    for m in headings(text):
+        raw = text[m.start():m.end()]
+
+        if heading_name(raw) == title.casefold():
+            matches.append((m.start(), m.end()))
+
+    if len(matches) != 1:
+        return None
+    return matches[0]
+def canonical_bdy(value):
+    value = value.strip()
+
+    value = re.sub(
+        r"^<noinclude\s*>",
+        "",
+        value,
+        flags=re.I
+    ).strip()
+
+    value = re.sub(
+        r"</noinclude\s*>$",
+        "",
+        value,
+        flags=re.I
+    ).strip()
+
+    if not HATNOTE_RE.match(value):
+        raise ValueError(
+            "canonibranch does not start with a hatnote."
+        )
+    return "<noinclude>" + value + "</noinclude>"
+def safe_prefix(body):
+                            # She can remove unnacessary text inside instruction
+                            # AND DO NOT REMOVE ANYTHING CONTANING REQUEST
+    if REQ_REE.search(body):
+        return False
+    #DEALING WITH COMMENTS
+    cleaned = COMNT_RE.sub("", body)
+
+    if "<!--" in cleaned or "-->" in cleaned:
+        return False
+    # CLEAN up noinclude 
+    cleaned = TAG_RE.sub("", cleaned)
+    code = mwparserfromhell.parse(cleaned)
+    for node in code.nodes:
+
+        # MONSTER checking remove added text.
+        if isinstance(node, mwparserfromhell.nodes.Text):
+            continue
+        # MONSTER CHECKING Hatnotes green light (good).
+        elif isinstance(node, mwparserfromhell.nodes.Template):
+            if str(node.name).strip().lower() == "hatnote":
+                continue
+            return False
+        # MONSTER CHECKING to Protect unexpected links and markupp.
+        else:
+            return False
+    return True
+
+def find_region(text, key):
+    heading = find_heading(text, key)
+
+    if heading is None:
+        return None
+    start, bdy_start = heading
+
+    following = [
+        m.start()
+        for m in headings(text)
+        if m.start() > start
+    ]
+    limit = min(following, default=len(text))
+    body = text[bdy_start:limit]
+    masked = COMNT_RE.sub(
+        lambda m: re.sub(r"[^\n]", " ", m.group()),
+        body
+    )
+    request = REQ_REE.search(masked)
+
+    if request:
+        end = bdy_start + request.start()
+    else:
+        end = limit
+    return start, bdy_start, end
+def build_sumari(keys):
+    nams = [
+        SECTONS[k][2]
+        for k in SECTONS
+        if k in keys
+    ]
+
+    joined = (
+        nams[0]
+        if len(nams) == 1
+        else ", ".join(nams[:-1]) + " and " + nams[-1]
+    )
+
+    return (
+        f"([[User:{BOT_NAME}|Bot]]) "
+        f"Clerking: Restore {joined} instructions."
+    )
+def process_rmtr_restore():
+    log("Starting check.")
+    branchx = load_branchx()
+    canoni= {
+        key: canonical_bdy(branchx[spec[0]])
+        for key, spec in SECTONS.items()
+    }
+    page = pywikibot.Page(SITE, RMTR_PAGE)
+    page.get()
+    original = page.text
+    base_revid = page.latest_revision_id
+    last_editor = page.latest_revision.user
+
+    if last_editor and last_editor.lower() == BOT_NAME.lower():
+        log("Bot is thr last editor so Skip.")
+        return
+    replacements = []
+    restored = []
+
+    for key in SECTONS:
+        region = find_region(original, key)
+        if region is None:
+            log(f"{key}: heading misssing Skip.")
+            continue
+        start, bdy_start, end = region
+        body = original[bdy_start:end]
+
+        if not safe_prefix(body):
+            log(
+                f"{key}: unxpected "
+                "Skiping to protect requests."
+            )
+            continue
+        # I THINK I JUST INSERT THIS LOGIC BECAUSE OF THE BLANK LINES WITH THIS NO BLANK LINES BTW HEADING
+        # INSTRUSTION AND THE FIRST REQUEST BUT I WILL ELAVATE LATER ON TASK 003.
+        expected = "\n" + canoni[key].strip() + "\n"
+
+        if key == "ADMIN":
+            if body == expected:
+                log(f"{key}: correct.")
+                continue
+        else:
+            if body.rstrip() == expected.rstrip():
+                log(f"{key}: correct.")
+                continue
+            replacements.append(
+                (bdy_start, end, expected)
+            )
+            restored.append(key)
+
+        log(f"{key}: instruction differs. restoring.")
+    if not replacements:
+        log("Nothing to restore.")
+        return
+    ordered = sorted(replacements)
+    for first, second in zip(ordered, ordered[1:]):
+        if first[1] > second[0]:
+            raise ValueError(
+                "Ovelapping. Aborting."
+            )
+
+    fresh_text = original
+    for start, end, block in reversed(ordered):
+        fresh_text = (
+            fresh_text[:start]
+            + block
+            + fresh_text[end:]
+        )
+    if fresh_text == original:
+        return
+    sammari = build_sumari(restored)
+
+    if DRY_RUN:
+        log("DRY RUN: proposed changes:")
+        for line in difflib.unified_diff(
+            original.splitlines(),
+            fresh_text.splitlines(),
+            fromfile="current",
+            tofile="proposed",
+            lineterm=""
+        ):
+            print(line)
+        log(f"DRY runer ON: {sammari}")
+        return
+    if chek_emrgncy_stp() or not task_enabld():
+        log("Stopped before saving.")
+        return
+    latest = next(page.revisions(total=1))
+    if latest.revid != base_revid:
+        log("Page changed during runnining. Aborting.")
+        return
+    try:
+        page.text = fresh_text
+        page.save(
+            sammari=sammari,
+            bot=True,
+            minor=True,
+            baserevid=base_revid
+        )
+        log(f"Saved: {sammari}")
+    except EditConflictError:
+        log("Edit conflict next run gonna retry.")
+
+def main():
+    log("Starting")
+    SITE.login()
+    if chek_emrgncy_stp():
+        log("Bot stoped by shutoff page.")
+        return
+    if not task_enabld():
+        log("task 2 disabed.")
+        return
+
+    try:
+        process_rmtr_restore()
+    except Exception:
+        log("task 2 crashed:\n" + traceback.format_exc())
+    log("Finished.")
+if __name__ == "__main__":
+    main()
